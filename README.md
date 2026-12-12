@@ -169,6 +169,24 @@ Hormonal birth control fades the hormone chart and treats phase-based
 forecasts as background only. Postpartum flattens projections and leans
 toward staying in. Each adds its own explanation and clinician list.
 
+### Solo mode
+
+A checkbox per tab, on the new-forecast screen and in Settings, for tracking
+someone without sending an invite.
+
+- The forecast runs on the period starts and observations you log.
+- Nothing is inferred from mood or energy. Without a logged start, the dial
+  waits for one instead of guessing.
+- Patterns shows how your observations line up with her cycle once a few
+  starts are logged.
+- The invite card is replaced by a "Not shared with her" note, the tab is
+  tagged *solo*, and Model Guidance and *make your call first* are hidden,
+  since there are no reports from her to compare.
+- Turning solo off (or tapping *Invite her instead*) brings back the invite
+  card. If she accepts, everything marked *Shared* carries over and becomes
+  visible to her; *Only me* entries stay private. The setting is sealed with
+  your key, and it disappears once she has joined.
+
 ### Sharing
 
 - **One forecast per person.** Make as many as you need, each as its own
@@ -200,6 +218,19 @@ toward staying in. Each adds its own explanation and clinician list.
   shared on forecasts you joined, and removes every login credential.
 - **Adults only.** Sign-up and invite acceptance both require confirming 18
   or older, enforced by the server.
+
+### Speed
+
+- Entries are kept on the device exactly as the server sent them, still
+  encrypted, so the app opens straight onto your data and pulls only what's
+  new in the background. A small *Syncing* indicator shows while it runs.
+- A full sync runs every few hours, and whenever someone leaves a forecast,
+  so deletions and erasures reach every device.
+- The first visit on a new device shows a *Syncing this forecast* card
+  instead of a blank page.
+- The worker reads entries in parallel batches with edge caching, since
+  entries never change once written.
+- Signing out or deleting the account clears the device cache.
 
 ### Everywhere
 
