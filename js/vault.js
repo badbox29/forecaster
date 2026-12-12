@@ -157,17 +157,23 @@ const Vault = (() => {
   let _db;
   function db() {
     return _db ||= new Promise((res, rej) => {
-      const r = indexedDB.open('forecast', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('keys');
+      const r = indexedDB.open('forecast', 2);
+      r.onupgradeneeded = () => {
+        const d = r.result;
+        if (!d.objectStoreNames.contains('keys')) d.createObjectStore('keys');
+        // Sync cache: entries exactly as the server sent them (still
+        // encrypted), so a visit shows data at once and pulls only what's new.
+        if (!d.objectStoreNames.contains('cache')) d.createObjectStore('cache');
+      };
       r.onsuccess = () => res(r.result);
       r.onerror = () => rej(r.error);
     });
   }
-  async function store(mode, fn) {
+  async function store(mode, fn, name = 'keys') {
     const d = await db();
     return new Promise((res, rej) => {
-      const t = d.transaction('keys', mode);
-      const req = fn(t.objectStore('keys'));
+      const t = d.transaction(name, mode);
+      const req = fn(t.objectStore(name));
       t.oncomplete = () => res(req?.result ?? null);     // resolve on COMMIT
       t.onerror = () => rej(t.error);
     });
@@ -176,9 +182,18 @@ const Vault = (() => {
   const loadDataKey  = pid => store('readonly', s => s.get(pid)).catch(() => null);
   const forgetDataKey = pid => store('readwrite', s => s.delete(pid));
 
+  // Cache keys are "<personId>:<what>", so one person's cache can be
+  // cleared without touching anyone else who uses this browser.
+  const cacheGet = k => store('readonly', s => s.get(k), 'cache').catch(() => null);
+  const cachePut = (k, v) => store('readwrite', s => s.put(v, k), 'cache').catch(() => null);
+  const cacheDelete = k => store('readwrite', s => s.delete(k), 'cache').catch(() => null);
+  const cacheClear = pid => store('readwrite',
+    s => s.delete(IDBKeyRange.bound(`${pid}:`, `${pid}:\uffff`)), 'cache').catch(() => null);
+
   return {
     seal, open, newIdentity, rewrapIdentity, fromRecoveryText,
     newForecast, forecastFromRaw, unwrapForecast, wrapForecast, fragmentKey, parseFragmentKey,
     saveDataKey, loadDataKey, forgetDataKey,
+    cacheGet, cachePut, cacheDelete, cacheClear,
   };
 })();

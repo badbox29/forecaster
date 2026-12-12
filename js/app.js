@@ -88,10 +88,11 @@
     const k = S.dataKey && f.wrappedKey ? await Vault.unwrapForecast(S.dataKey, f.wrappedKey, f.id, f.kcv) : null;
     let shared = { ...DEFAULT_SHARED };
     if (k && f.sharedEnc) { try { shared = { ...shared, ...await Vault.open(k.key, f.sharedEnc, `shared:${f.id}`) }; } catch {} }
-    let own = { label: 'Forecast', relation: 'partner', callFirst: true };
+    let own = { label: 'Forecast', relation: 'partner', callFirst: true, solo: false };
     if (f.role === 'owner' && f.ownerEnc) { try { own = { ...own, ...await Vault.open(S.dataKey, f.ownerEnc, `owner:${f.id}`) }; } catch {} }
     Object.assign(f, { key: k, locked: !k, ...shared, ...(f.role === 'owner' ? own : {}) });
     f.typical = Insights.projectionTable(f.context);   // null = the textbook table
+    f.isSolo = f.role === 'owner' && !!f.solo && !f.subjectId;
     return f;
   }
 
@@ -108,11 +109,11 @@
   // never change once written.
   const plainCache = new Map();
   async function plainEntries(f) {
-    const out = [];
-    for (const e of S.raw[f.id]?.values() || []) {
-      if (!plainCache.has(e.id)) plainCache.set(e.id, await decryptEntry(f, e));
-      out.push(plainCache.get(e.id));
-    }
+    const all = [...(S.raw[f.id]?.values() || [])];
+    const todo = all.filter(e => !plainCache.has(e.id));
+    const done = await Promise.all(todo.map(e => decryptEntry(f, e)));
+    todo.forEach((e, i) => plainCache.set(e.id, done[i]));
+    const out = all.map(e => plainCache.get(e.id));
     const resolved = resolveEntries(out);
     return { entries: resolved.filter(e => !e.unreadable), unreadable: resolved.filter(e => e.unreadable).length };
   }
@@ -150,8 +151,25 @@
   async function route(pending) {
     if (pending.invite) return gateJoin(pending.invite, pending.k);
     if (!Local.get('session')) return gateSignIn();
+    // Seen this account on this device before? Show it straight away from
+    // the device cache and check with the server in the background.
+    const sid = Local.get('session');
+    const cached = await Vault.cacheGet('me');
+    if (cached?.sid === sid && cached.me?.person) {
+      S.me = cached.me.person;
+      S.dataKey = await Vault.loadDataKey(S.me.id);
+      if (S.dataKey) {
+        S.meSnapshot = JSON.stringify(cached.me);
+        await enterApp(cached.me.forecasts, pending);
+        refreshMe();
+        return;
+      }
+    }
+    showGate(h('div', { class: 'gate-card sheet' }, ...gateHeader('Forecast', 'Loading your forecasts\u2026')));
     try {
       const me = await Api.me();
+      Vault.cachePut('me', { sid, me });
+      S.meSnapshot = JSON.stringify(me);
       S.me = me.person;
       S.dataKey = await Vault.loadDataKey(S.me.id);
       if (!S.dataKey) return gateUnlock(() => enterApp(me.forecasts, pending));
@@ -491,8 +509,41 @@
     $('settingsBtn').innerHTML = ICON.gear;
     $('settingsBtn').onclick = openSettings;
     renderTabs();
-    if (S.active) await refresh(S.active, true);
+    lastWidth = $('main').clientWidth;
+    if (S.active) await loadCached(S.active);
     await render();
+    if (S.active) syncInBackground(S.active);
+  }
+
+  // Check the account with the server after showing the cached copy.
+  // Updates tabs and settings if anything changed elsewhere.
+  async function refreshMe() {
+    let me;
+    try { me = await Api.me(); }
+    catch (e) {
+      if (e.status === 401) { Local.set('session', ''); Vault.cacheDelete('me'); return gateSignIn(); }
+      return;    // offline or the server is slow: the cached view stays
+    }
+    Vault.cachePut('me', { sid: Local.get('session'), me });
+    const snap = JSON.stringify(me);
+    if (snap === S.meSnapshot) return;
+    S.meSnapshot = snap;
+    S.me = me.person;
+    const list = [];
+    for (const f of me.forecasts) {
+      const old = S.forecasts.find(x => x.id === f.id);
+      // Someone left or was removed: she may have erased what she wrote, so
+      // this tab gets a full sync rather than an incremental one.
+      if (old && old.subjectId && old.subjectId !== f.subjectId) { fullAt[f.id] = 0; delete S.raw[f.id]; Vault.cacheDelete(cacheKey(f.id)); }
+      list.push(await decorate(f));
+    }
+    // Forget the cache of any tab this account no longer has.
+    for (const old of S.forecasts) if (!list.some(f => f.id === old.id)) { Vault.cacheDelete(cacheKey(old.id)); delete S.raw[old.id]; }
+    S.forecasts = list;
+    if (!list.some(f => f.id === S.active)) { S.active = list[0]?.id || null; Local.set('tab', S.active || ''); resetDecks(); }
+    renderTabs();
+    if (S.active) { await loadCached(S.active); syncInBackground(S.active); }
+    if (typingNow()) S.stale = true; else await render();
   }
 
   // An unlock link carries a forecast key for a member whose device lost
@@ -518,34 +569,111 @@
       class: 'tab', role: 'tab', type: 'button', 'aria-selected': String(f.id === S.active),
       onclick: async () => {
         S.active = f.id; Local.set('tab', f.id); resetDecks();
-        renderTabs(); await render();
-        await refresh(f.id, !S.raw[f.id]);
+        renderTabs();
+        await loadCached(f.id);
         await render();
+        syncInBackground(f.id);
       },
     }, tabName(f),
        f.locked ? h('span', { class: 'tag', text: 'locked' })
+       : f.isSolo ? h('span', { class: 'tag', text: 'solo' })
        : f.role === 'owner' && !f.subjectId ? h('span', { class: 'tag', text: 'invite' }) : null));
     tabs.push(h('button', { class: 'tab', type: 'button', 'aria-label': 'Add a forecast', onclick: openNewForecast }, '+ Add'));
     $('tabs').replaceChildren(...tabs);
   }
 
-  async function refresh(fid, full) {
-    const f = S.forecasts.find(x => x.id === fid);
-    if (!f || f.locked) return;
-    if (full || !S.raw[fid]) { S.raw[fid] = new Map(); S.cursor[fid] = ''; }
-    let since = S.cursor[fid] ? String(Math.max(0, +S.cursor[fid] - 300000)).padStart(13, '0') : '';
-    for (let page = 0; page < 20; page++) {
-      const r = await Api.sync(fid, since);
-      for (const e of r.entries) S.raw[fid].set(e.id, e);
-      if (r.cursor) S.cursor[fid] = r.cursor;
-      if (!r.more) break;
-      since = r.cursor;
-    }
+  // ── sync, with a device cache ────────────────────────────────────────
+  // Entries are kept on the device exactly as the server sent them, still
+  // encrypted. A visit shows them at once and pulls only what's new. Every
+  // few hours a full sync runs instead, which also picks up deletions.
+  //
+  // A sync builds into a new map and swaps it in at the end, so a render
+  // that happens mid-sync never sees a half-empty forecast.
+  const FULL_EVERY = 6 * 60 * 60 * 1000;
+  const inFlight = {}, fullAt = {}, syncError = {};
+  let syncing = 0;
+  const cacheKey = fid => `${S.me.id}:f:${fid}`;
+
+  function setSyncing(d) {
+    syncing = Math.max(0, syncing + d);
+    const el = $('syncState');
+    if (el) el.hidden = syncing === 0;
+  }
+
+  async function loadCached(fid) {
+    if (S.raw[fid]) return true;
+    const c = await Vault.cacheGet(cacheKey(fid));
+    if (!c?.entries) return false;
+    S.raw[fid] = new Map(c.entries.map(e => [e.id, e]));
+    S.cursor[fid] = c.cursor || '';
+    fullAt[fid] = c.fullAt || 0;
+    return true;
+  }
+
+  function persist(fid) {
+    if (!S.raw[fid] || !S.me) return;
+    Vault.cachePut(cacheKey(fid), { entries: [...S.raw[fid].values()], cursor: S.cursor[fid] || '', fullAt: fullAt[fid] || 0 });
+  }
+
+  /** Sync one forecast. Resolves true if anything changed. */
+  function refresh(fid, full = false) {
+    if (inFlight[fid]) return inFlight[fid];
+    const run = (async () => {
+      await null;
+      const f = S.forecasts.find(x => x.id === fid);
+      if (!f || f.locked) return false;
+      setSyncing(1);
+      try {
+        await loadCached(fid);
+        const whole = full || !S.raw[fid] || Date.now() - (fullAt[fid] || 0) > FULL_EVERY;
+        const next = whole ? new Map() : new Map(S.raw[fid]);
+        let cursor = whole ? '' : (S.cursor[fid] || '');
+        // Re-pull the last five minutes to absorb KV list lag; entries never
+        // change, so the overlap is harmless.
+        let since = cursor ? String(Math.max(0, +cursor - 300000)).padStart(13, '0') : '';
+        for (let page = 0; page < 50; page++) {
+          const r = await Api.sync(fid, since);
+          for (const e of r.entries) next.set(e.id, e);
+          if (r.cursor) cursor = r.cursor;
+          if (!r.more) break;
+          since = r.cursor;
+        }
+        const prev = S.raw[fid];
+        const changed = !prev || prev.size !== next.size || [...next.keys()].some(k => !prev.has(k));
+        S.raw[fid] = next;
+        S.cursor[fid] = cursor;
+        if (whole) fullAt[fid] = Date.now();
+        delete syncError[fid];
+        persist(fid);
+        return changed;
+      } finally { setSyncing(-1); }
+    })();
+    inFlight[fid] = run;
+    run.finally(() => { if (inFlight[fid] === run) delete inFlight[fid]; }).catch(() => {});
+    return run;
+  }
+
+  function syncInBackground(fid) {
+    refresh(fid).then(changed => {
+      if (!changed || fid !== S.active || $('app').hidden) return;
+      if (typingNow()) S.stale = true; else render();
+    }).catch(e => {
+      if (e.status === 401) { Local.set('session', ''); Vault.cacheDelete('me'); return gateSignIn(); }
+      // Only worth showing when there is nothing on screen to fall back on.
+      if (!S.raw[fid] && fid === S.active) { syncError[fid] = e.message; render(); }
+    });
+  }
+
+  function typingNow() {
+    return [...document.querySelectorAll('#main textarea')].some(t => t.value.trim())
+      || !!document.querySelector('#main .composer-body[data-dirty]')
+      || /INPUT|TEXTAREA/.test(document.activeElement?.tagName || '');
   }
 
   async function save(fid, entries) {
     const r = await Api.write(fid, entries);
     for (const e of r.written) S.raw[fid].set(e.id, e);
+    persist(fid);
     await render();
   }
 
@@ -557,6 +685,7 @@
     let kids;
     if (!f) kids = [emptyState()];
     else if (f.locked) kids = [lockedView(f)];
+    else if (!S.raw[f.id]) kids = [syncView(f)];
     else {
       const { entries, unreadable } = await plainEntries(f);
       kids = f.role === 'owner' ? ownerView(f, entries) : subjectView(f, entries);
@@ -564,6 +693,19 @@
         text: `${unreadable} older ${unreadable === 1 ? 'entry was' : 'entries were'} sealed with a key this device no longer has.` }));
     }
     if (seq === renderSeq) $('main').replaceChildren(...kids);
+  }
+
+  // First visit to a tab on this device: nothing cached yet.
+  function syncView(f) {
+    if (syncError[f.id]) {
+      return h('section', { class: 'sheet' },
+        h('h2', { text: 'Couldn\u2019t load this forecast' }),
+        h('p', { class: 'muted', text: syncError[f.id] }),
+        h('button', { class: 'btn', type: 'button', onclick: () => { delete syncError[f.id]; render(); syncInBackground(f.id); } }, 'Try again'));
+    }
+    return h('section', { class: 'sheet syncing' },
+      h('p', { class: 'muted', text: 'Syncing this forecast\u2026' }),
+      h('p', { class: 'small muted', text: 'The first time on a device takes a moment. After that it opens straight away.' }));
   }
 
   function emptyState() {
@@ -609,15 +751,18 @@
     const partner = f.relation === 'partner';
     const out = [];
 
-    if (!f.subjectId) out.push(inviteCard(f));
+    if (f.isSolo) out.push(soloNote(f));
+    else if (!f.subjectId) out.push(inviteCard(f));
     out.push(hero(cycle, herName, f, entries));
     const starts = entries.filter(e => e.kind === 'period').map(e => e.date);
     const todayBody = todayCard(estimateReadings(entries, starts, f, f.subjectId, today), partner, f.subjectId ? 'her' : null, herName,
       trendReadings(entries, starts, f, f.subjectId, today), Insights.todayNote(f.context, false));
+    // Solo: Model Guidance compares her reports with yours, and there are
+    // no reports from her, so the top deck is just Today.
     out.push(deck('now', [
       { title: 'Today', aside: Dates.pretty(today), body: sealed ? [sealedBanner(herName), todayBody] : todayBody },
-      modelPanel(f, entries, { you: false, sealed, herName, partner }),
-    ], { rotate: true }));
+      ...(f.isSolo ? [] : [modelPanel(f, entries, { you: false, sealed, herName, partner })]),
+    ], { rotate: !f.isSolo }));
 
     const adv = Advisory.forOwner({ cycle, readings, relation: f.relation, name: herName, date: today });
     out.push(h('section', { class: 'advisory' + (/Clear|Fair/.test(adv.headline) ? ' fair' : '') },
@@ -631,7 +776,8 @@
 
     const other = f.subjectId ? f.subjectName : null;
     const myToday = myLatestToday(allEntries, 'owner');
-    out.push(composer(sealed ? 'Make your call' : Object.keys(myToday).length ? 'Update your read' : `Log ${herName}\u2019s readings`, readingForm({
+    out.push(composer(sealed ? 'Make your call' : Object.keys(myToday).length ? 'Update your read'
+      : f.isSolo ? 'Log your observations' : `Log ${herName}\u2019s readings`, readingForm({
       showDesire: partner, peri: !!f.context?.perimenopause, otherName: other, defaultVis: 'shared', prefill: myToday,
       onSave: async (fields, body, vis, date) => {
         // A call is blind if her report for that date wasn't visible yet.
@@ -764,6 +910,26 @@
     } }, 'Share') : null;
     return h('div', {}, h('div', { class: 'row' }, h('div', { class: 'grow' }, field), copy, share),
       h('p', { class: 'small muted', text: note }));
+  }
+
+  // Shown on a solo tab instead of the invite card.
+  function soloNote(f) {
+    const go = h('button', { class: 'btn quiet', type: 'button' }, `Invite ${f.label} instead`);
+    go.onclick = () => busy(go, () => setSolo(f, false));
+    return h('section', { class: 'sheet solo-note' },
+      h('div', { class: 'row' }, h('span', { class: 'badge solo', text: 'Solo mode' }), h('strong', { text: `Not shared with ${f.label}` })),
+      h('p', { class: 'small muted', text: `This forecast runs on the period starts and observations you log. Nothing is guessed from mood or energy: without a logged start, the dial waits for one. Patterns shows how your observations line up with ${f.label}’s cycle once a few starts are in.` }),
+      h('p', { class: 'small muted', text: `If you invite ${f.label} later, everything you’ve marked Shared becomes visible to her. Only me entries stay private.` }),
+      go);
+  }
+
+  async function setSolo(f, on) {
+    if (!on && !confirm(`Turning off solo mode shows the invite card. If ${f.label} accepts an invite, everything you’ve marked Shared becomes visible to her. Continue?`)) return false;
+    const r = await Api.settings(f.id, { ownerEnc: await sealOwner(f.id, ownOf(f, { solo: on })) });
+    Object.assign(f, r.forecast); await decorate(f);
+    resetDecks(); renderTabs(); await render();
+    toast(on ? 'Solo mode on' : 'Solo mode off');
+    return true;
   }
 
   function inviteCard(f) {
@@ -975,7 +1141,7 @@
     if (ctx.perimenopause) extra.push(h('div', { class: 'ins-block' }, h('strong', { text: 'Transition symptoms, last 30 days' }),
       h('p', { class: 'small', text: recent || 'None logged yet. The check-in includes night sweats, brain fog, joint aches, heavy flow, palpitations and feeling anxious.' })));
     const labels = { mood: 'Mood', energy: 'Energy', desire: 'Desire', social: 'Social' };
-    const whose = you ? 'Yours' : 'Hers';
+    const whose = you ? 'Yours' : f.isSolo ? 'Observed' : 'Hers';
     const compare = c => {
       if (!c.count) return 'No readings yet';
       const n = `${c.count} day${c.count > 1 ? 's' : ''}${c.cycles > 1 ? `, ${c.cycles} cycles` : ''}`;
@@ -989,7 +1155,7 @@
     const tag = Insights.activeLabel(ctx);
     return {
       title: 'Patterns',
-      aside: (you ? 'You vs typical' : `${name} vs typical`) + (tag.length ? ` for ${tag[0]}` : ''),
+      aside: (you ? 'You vs typical' : f.isSolo ? 'Your observations vs typical' : `${name} vs typical`) + (tag.length ? ` for ${tag[0]}` : ''),
       body: cycle ? [
         h('div', { class: 'keys' },
           h('span', { class: 'key' }, h('i', { style: 'border-top:2px dashed var(--ink-2)' }), 'Typical'),
@@ -1379,11 +1545,12 @@
   const sealShared = (f, shared) => Vault.seal(f.key.key, shared, `shared:${f.id}`);
   const sealOwner = (fid, own) => Vault.seal(S.dataKey, own, `owner:${fid}`);
   // The whole owner blob, so saving one field never drops another.
-  const ownOf = (f, patch = {}) => ({ label: f.label, relation: f.relation, callFirst: f.callFirst !== false, ...patch });
+  const ownOf = (f, patch = {}) => ({ label: f.label, relation: f.relation, callFirst: f.callFirst !== false, solo: !!f.solo, ...patch });
 
   function openNewForecast() {
     const label = h('input', { type: 'text', placeholder: 'Wife, Sister, Jess', maxlength: 24 });
     const rel = relationSeg('partner');
+    const soloBox = h('input', { type: 'checkbox' });
     const go = h('button', { class: 'btn', type: 'button' }, 'Create forecast');
     go.onclick = () => busy(go, async () => {
       if (!label.value.trim()) return toast('Give the tab a name.');
@@ -1393,7 +1560,7 @@
       const r = await Api.createForecast({
         id: fid, kcv: k.kcv, wrappedKey: k.wrappedKey,
         sharedEnc: await Vault.seal(k.key, { ...DEFAULT_SHARED, asksDesire: relation === 'partner' }, `shared:${fid}`),
-        ownerEnc: await sealOwner(fid, { label: label.value.trim(), relation, callFirst: true }),
+        ownerEnc: await sealOwner(fid, { label: label.value.trim(), relation, callFirst: true, solo: soloBox.checked }),
       });
       S.forecasts.push(await decorate(r.forecast));
       S.active = fid; Local.set('tab', fid);
@@ -1404,6 +1571,8 @@
       h('p', { class: 'muted', text: 'One forecast per person. The tab name is encrypted, so only you can see it.' }),
       group('Tab name', label), group('Relationship', rel),
       h('p', { class: 'small muted', text: 'Partner forecasts include the desire reading and the partner advisory. Family and friend forecasts leave those out.' }),
+      h('label', { class: 'row small check' }, soloBox, h('span', {}, h('strong', { text: 'Solo mode' }),
+        h('span', { class: 'muted', text: ' Track from what you log, without sending an invite. You can invite her later.' }))),
       go);
   }
 
@@ -1475,7 +1644,7 @@
     });
     return h('div', { class: 'ctx-box', style: 'margin-top:20px' },
       h('strong', { text: you ? 'Your situation' : `${who}\u2019s situation` }),
-      h('p', { class: 'small muted', text: `Tailors the forecast, meters, charts and check-in to anything that applies to ${who}. ${you ? f.ownerName : 'She'} can see and change these too.` }),
+      h('p', { class: 'small muted', text: `Tailors the forecast, meters, charts and check-in to anything that applies to ${who}. ${f.isSolo ? 'If you invite her later, she can see and change these too.' : `${you ? f.ownerName : 'She'} can see and change these too.`}` }),
       ...boxes);
   }
 
@@ -1523,7 +1692,23 @@
       const callFirst = h('label', { class: 'row small check', style: 'margin-top:16px' }, cf,
         h('span', {}, h('strong', { text: 'Make your call first' }),
           h('span', { class: 'muted', text: ' Hide her report for today until you’ve logged your own read. Reads made after seeing hers don’t count toward accuracy.' })));
-      parts.push(group('Tab name', label), group('Relationship', rel), saveBtn, callFirst, contextSettings(f), ...cycleSettings(f), unlockLinkSection(f));
+      let soloRow = null;
+      if (!f.subjectId) {
+        const sb = h('input', { type: 'checkbox' });
+        sb.checked = !!f.solo;
+        sb.onchange = async () => {
+          sb.disabled = true;
+          try {
+            if (sb.checked && f.hasPendingInvite) { await Api.cancelInvite(f.id); f.hasPendingInvite = false; }
+            if (!(await setSolo(f, sb.checked))) sb.checked = !sb.checked;
+          } catch (e) { sb.checked = !sb.checked; toast(e.message); }
+          finally { sb.disabled = false; }
+        };
+        soloRow = h('label', { class: 'row small check', style: 'margin-top:16px' }, sb,
+          h('span', {}, h('strong', { text: 'Solo mode' }),
+            h('span', { class: 'muted', text: ` Track ${f.label} from what you log, without an invite.${f.hasPendingInvite ? ' Turning it on cancels the open invite.' : ''}` })));
+      }
+      parts.push(group('Tab name', label), group('Relationship', rel), saveBtn, soloRow, f.isSolo ? null : callFirst, contextSettings(f), ...cycleSettings(f), unlockLinkSection(f));
     }
 
     const danger = [];
@@ -1580,10 +1765,12 @@
   async function afterRemoval(msg) {
     S.forecasts = S.forecasts.filter(x => x.id !== S.active);
     delete S.raw[S.active];
-    S.active = S.forecasts[0]?.id || null; Local.set('tab', S.active || '');
+    Vault.cacheDelete(cacheKey(S.active));
+    S.active = S.forecasts[0]?.id || null; Local.set('tab', S.active || ''); resetDecks();
     renderTabs();
-    if (S.active) await refresh(S.active, true);
+    if (S.active) await loadCached(S.active);
     await render(); toast(msg);
+    if (S.active) syncInBackground(S.active);
   }
 
   // ── account ──────────────────────────────────────────────────────────
@@ -1624,7 +1811,8 @@
 
   async function signOut() {
     try { await Api.signOut(); } catch {}
-    if (S.me) await Vault.forgetDataKey(S.me.id).catch(() => {});
+    if (S.me) { await Vault.forgetDataKey(S.me.id).catch(() => {}); await Vault.cacheClear(S.me.id); }
+    await Vault.cacheDelete('me');
     Local.set('session', ''); Local.set('tab', '');
     cleanUrl();
     location.reload();
@@ -1634,6 +1822,7 @@
     const out = { exportedAt: new Date().toISOString(), nickname: S.me.displayName, forecasts: [] };
     for (const f of S.forecasts) {
       if (f.locked) { out.forecasts.push({ name: tabName(f), locked: true }); continue; }
+      await inFlight[f.id]?.catch(() => {});
       await refresh(f.id, true);
       const { entries } = await plainEntries(f);
       out.forecasts.push({
@@ -1655,6 +1844,7 @@
     for (const f of S.forecasts) f.role === 'owner' ? await destroyForecast(f) : await leaveForecast(f, true);
     await Api.deleteAccount();
     await Vault.forgetDataKey(S.me.id).catch(() => {});
+    await Vault.cacheClear(S.me.id); await Vault.cacheDelete('me');
     Local.set('session', ''); Local.set('tab', '');
     location.reload();
   }
@@ -1662,14 +1852,10 @@
   // ── keep current ─────────────────────────────────────────────────────
   async function tick() {
     if (document.hidden || !S.active || !$('overlay').hidden || $('app').hidden) return;
-    const typing = [...document.querySelectorAll('#main textarea')].some(t => t.value.trim())
-      || document.querySelector('#main .composer-body[data-dirty]')
-      || /INPUT|TEXTAREA/.test(document.activeElement?.tagName || '');
-    if (typing) return;
-    const before = S.raw[S.active]?.size || 0;
+    if (typingNow()) return;
     try {
-      await refresh(S.active, false);
-      if ((S.raw[S.active]?.size || 0) !== before) await render();
+      const changed = await refresh(S.active);
+      if (changed || S.stale) { S.stale = false; await render(); }
     } catch {}
   }
   setInterval(tick, 60000);
