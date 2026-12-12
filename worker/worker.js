@@ -61,6 +61,8 @@ const MAX_BODY         = 256 * 1024;
 const MAX_CT           = 16 * 1024;          // one encrypted entry
 const MAX_BLOB         = 2048;               // wrapped keys, kcv, settings blobs
 const SYNC_PAGE        = 400;
+const READ_BATCH       = 50;                 // parallel KV reads per batch
+const ENTRY_CACHE_TTL  = 60 * 60 * 24;       // entries never change
 
 // ── responses ──────────────────────────────────────────────────────────────
 
@@ -226,8 +228,8 @@ async function getMembership(env, fid, personId) {
 }
 
 // What each person may learn about a forecast record.
-async function forecastFor(env, meta, role, personId) {
-  const wrappedKey = await env[KV_BINDING].get(`f:${meta.id}:k:${personId}`);
+async function forecastFor(env, meta, role, personId, wrappedKey) {
+  if (wrappedKey === undefined) wrappedKey = await env[KV_BINDING].get(`f:${meta.id}:k:${personId}`);
   const base = {
     id: meta.id, role, ownerName: meta.ownerName, subjectName: meta.subjectName,
     kcv: meta.kcv, sharedEnc: meta.sharedEnc || null, wrappedKey, createdAt: meta.createdAt,
@@ -314,21 +316,28 @@ async function handleSync(request, env, fid, cors, access) {
     const last = await kv.get(`f:${fid}:last`);
     if (last && last < since) return ok({ entries: [], cursor: since, more: false }, cors);
   }
-  const entries = [];
-  let lc, cursor = since, more = false, reads = 0;
+  // First collect the key names to read, then read them in parallel
+  // batches. One read at a time made a full sync take seconds.
+  const names = [];
+  let lc, more = false;
   outer: do {
     const page = await kv.list({ prefix: `f:${fid}:e:`, limit: 1000, ...(lc ? { cursor: lc } : {}) });
     for (const k of page.keys) {
-      const ts = k.name.split(':')[3];
-      if (valid && ts < since) continue;
-      if (reads >= SYNC_PAGE) { more = true; break outer; }
-      reads++;
-      const v = await kv.get(k.name, { type: 'json' });
-      if (v && canReceive(access.sess.personId, v)) entries.push(v);
-      cursor = ts;
+      if (valid && k.name.split(':')[3] < since) continue;
+      if (names.length >= SYNC_PAGE) { more = true; break outer; }
+      names.push(k.name);
     }
     lc = page.list_complete ? null : page.cursor;
   } while (lc);
+
+  const entries = [];
+  for (let i = 0; i < names.length; i += READ_BATCH) {
+    // Entries are write-once, so an edge-cached copy is never stale.
+    const vals = await Promise.all(names.slice(i, i + READ_BATCH)
+      .map(n => kv.get(n, { type: 'json', cacheTtl: ENTRY_CACHE_TTL })));
+    for (const v of vals) if (v && canReceive(access.sess.personId, v)) entries.push(v);
+  }
+  const cursor = names.length ? names.at(-1).split(':')[3] : since;
   return ok({ entries, cursor, more }, cors);
 }
 
@@ -514,12 +523,15 @@ async function handleAuth(url, method, request, env, cors, ipHash) {
     const sess = await resolveSession(request, env);
     if (!sess) return err('Not signed in', 401, cors);
     const fids = (await kv.get(`pf:${sess.personId}`, { type: 'json' })) || [];
+    // Every tab's records are read at once, not one tab after another.
+    const rows = await Promise.all(fids.map(fid => Promise.all([
+      getMembership(env, fid, sess.personId),
+      kv.get(`f:${fid}:meta`, { type: 'json' }),
+      kv.get(`f:${fid}:k:${sess.personId}`),
+    ])));
     const forecasts = [];
-    for (const fid of fids) {
-      const m = await getMembership(env, fid, sess.personId);
-      if (!m) continue;
-      const meta = await kv.get(`f:${fid}:meta`, { type: 'json' });
-      if (meta) forecasts.push(await forecastFor(env, meta, m.role, sess.personId));
+    for (const [m, meta, wrappedKey] of rows) {
+      if (m && meta) forecasts.push(await forecastFor(env, meta, m.role, sess.personId, wrappedKey));
     }
     return ok({ person: publicPerson(sess.person), forecasts }, cors);
   }
