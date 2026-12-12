@@ -95,6 +95,13 @@ p  { margin: 0; }
   display: flex; align-items: center; gap: 12px;
   padding: 12px 16px 8px;
 }
+.sync-state { font-size: 13px; color: var(--ink-3); display: inline-flex; align-items: center; gap: 6px; }
+.sync-state::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--cold); }
+@media (prefers-reduced-motion: no-preference) {
+  .sync-state::before { animation: sync-pulse 1s ease-in-out infinite alternate; }
+  @keyframes sync-pulse { from { opacity: .25; } }
+}
+.syncing { text-align: center; padding: 32px 18px; }
 .brand { font-family: var(--disp); font-weight: 700; font-size: 20px; flex: 1; display: flex; align-items: center; gap: 8px; }
 .brand svg { width: 26px; height: 26px; }
 .tabs {
@@ -354,6 +361,8 @@ textarea.mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace
 .score-num { font-family: var(--disp); font-weight: 700; font-size: 28px; }
 .discussion { background: var(--sheet-2); border-radius: var(--r-sm); padding: 12px 14px; }
 .discussion > * + * { margin-top: 6px; }
+.badge.solo { background: var(--occl-sk); color: var(--occl); }
+.solo-note .row { gap: 10px; }
 .badge.update { background: var(--cold-sk); color: var(--cold); }
 .badge.call { background: var(--sun-sk); color: var(--sun); }
 .callout { background: var(--cold-sk); border-radius: var(--r-sm); padding: 10px 12px; font-size: 14px; }
